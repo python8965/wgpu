@@ -179,6 +179,21 @@ pub enum BuildAccelerationStructureError {
         "Tlas {0:?} dependent {1:?} is missing AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN"
     )]
     TlasDependentMissingVertexReturn(ResourceErrorIdent, ResourceErrorIdent),
+
+    #[error("Blas {0:?} AABB geometry stride was required to be at least {1} but stride given was {2}")]
+    AabbStrideTooSmall(ResourceErrorIdent, u64, u64),
+
+    #[error("Blas {0:?} AABB geometry stride was required to be a multiple of {1} but stride given was {2}")]
+    AabbStrideUnaligned(ResourceErrorIdent, u64, u64),
+
+    #[error("Blas {0:?} AABB geometry primitive offset was required to be a multiple of {1} but offset given was {2}")]
+    AabbPrimitiveOffsetUnaligned(ResourceErrorIdent, u64, u64),
+
+    #[error("Blas {0:?} build AABB primitive count is greater than creation count (build: {1:?}, creation: {2:?})")]
+    IncompatibleBlasAabbPrimitiveCount(ResourceErrorIdent, u32, u32),
+
+    #[error("Blas {0:?} geometry kind at build differs from creation (triangles vs AABBs)")]
+    IncompatibleBlasGeometryKind(ResourceErrorIdent),
 }
 
 impl WebGpuError for BuildAccelerationStructureError {
@@ -210,7 +225,12 @@ impl WebGpuError for BuildAccelerationStructureError {
             | Self::TlasInstanceCountExceeded(..)
             | Self::TransformMissing(..)
             | Self::UseTransformMissing(..)
-            | Self::TlasDependentMissingVertexReturn(..) => return ErrorType::Validation,
+            | Self::TlasDependentMissingVertexReturn(..)
+            | Self::AabbStrideTooSmall(..)
+            | Self::AabbStrideUnaligned(..)
+            | Self::AabbPrimitiveOffsetUnaligned(..)
+            | Self::IncompatibleBlasAabbPrimitiveCount(..)
+            | Self::IncompatibleBlasGeometryKind(..) => return ErrorType::Validation,
         };
         e.webgpu_error_type()
     }
@@ -255,8 +275,17 @@ pub struct BlasTriangleGeometry<'a> {
     pub transform_buffer_offset: Option<BufferAddress>,
 }
 
+#[derive(Debug)]
+pub struct BlasAabbGeometry<'a> {
+    pub size: &'a wgt::BlasAABBGeometrySizeDescriptor,
+    pub aabb_buffer: BufferId,
+    pub stride: BufferAddress,
+    pub primitive_offset: u32,
+}
+
 pub enum BlasGeometries<'a> {
     TriangleGeometries(Box<dyn Iterator<Item = BlasTriangleGeometry<'a>> + 'a>),
+    AabbGeometries(Box<dyn Iterator<Item = BlasAabbGeometry<'a>> + 'a>),
 }
 
 pub struct BlasBuildEntry<'a> {
@@ -320,8 +349,18 @@ pub struct TraceBlasTriangleGeometry {
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TraceBlasAabbGeometry {
+    pub size: wgt::BlasAABBGeometrySizeDescriptor,
+    pub aabb_buffer: BufferId,
+    pub stride: BufferAddress,
+    pub primitive_offset: u32,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceBlasGeometries {
     TriangleGeometries(Vec<TraceBlasTriangleGeometry>),
+    AabbGeometries(Vec<TraceBlasAabbGeometry>),
 }
 
 #[derive(Debug, Clone)]
@@ -372,8 +411,25 @@ pub struct BlasTriangleGeometryInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct ArcBlasAabbGeometry {
+    pub size: wgt::BlasAABBGeometrySizeDescriptor,
+    pub aabb_buffer: Arc<Buffer>,
+    pub stride: BufferAddress,
+    pub primitive_offset: u32,
+}
+
+/// [`BlasAabbGeometry`], without the resources.
+#[derive(Debug, Clone)]
+pub struct BlasAabbGeometryInfo {
+    pub size: wgt::BlasAABBGeometrySizeDescriptor,
+    pub stride: BufferAddress,
+    pub primitive_offset: u32,
+}
+
+#[derive(Debug, Clone)]
 pub enum ArcBlasGeometries {
     TriangleGeometries(Vec<ArcBlasTriangleGeometry>),
+    AabbGeometries(Vec<ArcBlasAabbGeometry>),
 }
 
 #[derive(Debug, Clone)]
