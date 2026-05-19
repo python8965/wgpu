@@ -20,18 +20,48 @@ use crate::{
     id::CommandEncoderId,
     init_tracker::MemoryInitKind,
     ray_tracing::{
-        ArcBlasBuildEntry, ArcBlasGeometries, ArcBlasTriangleGeometry, ArcTlasInstance,
+        ArcBlasBuildEntry, ArcBlasGeometries, ArcBlasTriangleGeometry, ArcBlasAabbGeometry, ArcTlasInstance,
         ArcTlasPackage, BlasBuildEntry, BlasGeometries, BuildAccelerationStructureError,
-        OwnedBlasBuildEntry, OwnedTlasPackage, TlasPackage,
+        OwnedBlasBuildEntry, OwnedTlasPackage, TlasPackage, BlasAabbGeometryInfo, BlasTriangleGeometryInfo,
     },
     resource::{Blas, BlasCompactState, Labeled, StagingBuffer, Tlas},
     scratch::ScratchBuffer,
     snatch::SnatchGuard,
+    track::{PendingTransition, Tracker},
 };
 use crate::{lock::RwLockWriteGuard, resource::RawResourceAccess};
 
 use crate::id::{BlasId, TlasId};
 
+struct TriangleBufferStore {
+    vertex_buffer: Arc<Buffer>,
+    vertex_transition: Option<PendingTransition<BufferUses>>,
+    index_buffer_transition: Option<(Arc<Buffer>, Option<PendingTransition<BufferUses>>)>,
+    transform_buffer_transition: Option<(Arc<Buffer>, Option<PendingTransition<BufferUses>>)>,
+    geometry: BlasTriangleGeometryInfo,
+    ending_blas: Option<Arc<Blas>>,
+}
+
+struct AabbBufferStore {
+    aabb_buffer: Arc<Buffer>,
+    aabb_transition: Option<PendingTransition<BufferUses>>,
+    geometry: BlasAabbGeometryInfo,
+    ending_blas: Option<Arc<Blas>>,
+}
+
+enum BlasBufferStore {
+    Triangle(TriangleBufferStore),
+    Aabb(AabbBufferStore),
+}
+
+impl BlasBufferStore {
+    fn take_ending_blas(&mut self) -> Option<Arc<Blas>> {
+        match self {
+            BlasBufferStore::Triangle(t) => t.ending_blas.take(),
+            BlasBufferStore::Aabb(a) => a.ending_blas.take(),
+        }
+    }
+}
 struct BlasStore<'a> {
     blas: Arc<Blas>,
     entries: hal::AccelerationStructureEntries<'a, dyn hal::DynBuffer>,
@@ -110,6 +140,7 @@ impl Global {
         let hub = &self.hub;
 
         let cmd_enc = hub.command_encoders.get(command_encoder_id);
+
         let mut cmd_buf_data = cmd_enc.data.lock();
 
         cmd_buf_data.push_with(|| -> Result<_, BuildAccelerationStructureError> {
@@ -138,6 +169,19 @@ impl Global {
                                 })
                                 .collect::<Result<_, BuildAccelerationStructureError>>()?;
                             ArcBlasGeometries::TriangleGeometries(tri_geo)
+                        }
+                        BlasGeometries::AabbGeometries(aabb_geometries) => {
+                            let aabb_geo = aabb_geometries
+                                .map(|ag| {
+                                    Ok(ArcBlasAabbGeometry {
+                                        size: ag.size.clone(),
+                                        aabb_buffer: self.resolve_buffer_id(ag.aabb_buffer)?,
+                                        stride: ag.stride,
+                                        primitive_offset: ag.primitive_offset,
+                                    })
+                                })
+                                .collect::<Result<_, BuildAccelerationStructureError>>()?;
+                            ArcBlasGeometries::AabbGeometries(aabb_geo)
                         }
                     };
                     Ok(ArcBlasBuildEntry {
@@ -568,7 +612,6 @@ impl CommandBufferMutable {
         }
     }
 }
-
 ///iterates over the blas iterator, and it's geometry, pushing the buffers into a storage vector (and also some validation).
 fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
     blas_iter: impl Iterator<Item = &'buffers OwnedBlasBuildEntry<ArcReferences>>,
@@ -592,6 +635,13 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 for (i, mesh) in triangle_geometries.iter().enumerate() {
                     let size_desc = match &blas.sizes {
                         wgt::BlasGeometrySizeDescriptors::Triangles { descriptors } => descriptors,
+                        wgt::BlasGeometrySizeDescriptors::AABBs { .. } => {
+                            return Err(
+                                BuildAccelerationStructureError::IncompatibleBlasGeometryKind(
+                                    blas.error_ident(),
+                                ),
+                            )
+                        }
                     };
                     if i >= size_desc.len() {
                         return Err(BuildAccelerationStructureError::IncompatibleBlasBuildSizes(
@@ -888,59 +938,128 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     });
                 }
             }
+            ArcBlasGeometries::AabbGeometries(aabb_geometries) => {
+                let mut aabb_entries = Vec::<hal::AccelerationStructureAABBs<dyn hal::DynBuffer>>::new();
+                for (i, aabb) in aabb_geometries.iter().enumerate() {
+                    let size_desc = match &blas.sizes {
+                        wgt::BlasGeometrySizeDescriptors::AABBs { descriptors } => descriptors,
+                        wgt::BlasGeometrySizeDescriptors::Triangles { .. } => {
+                            return Err(
+                                BuildAccelerationStructureError::IncompatibleBlasGeometryKind(
+                                    blas.error_ident(),
+                                ),
+                            )
+                        }
+                    };
+                    if i >= size_desc.len() {
+                        return Err(BuildAccelerationStructureError::IncompatibleBlasBuildSizes(
+                            blas.error_ident(),
+                        ));
+                    }
+                    let size_desc = &size_desc[i];
+
+                    if size_desc.flags != aabb.size.flags {
+                        return Err(BuildAccelerationStructureError::IncompatibleBlasFlags(
+                            blas.error_ident(),
+                            size_desc.flags,
+                            aabb.size.flags,
+                        ));
+                    }
+
+                    if size_desc.primitive_count < aabb.size.primitive_count {
+                        return Err(
+                            BuildAccelerationStructureError::IncompatibleBlasAabbPrimitiveCount(
+                                blas.error_ident(),
+                                aabb.size.primitive_count,
+                                size_desc.primitive_count,
+                            ),
+                        );
+                    }
+
+                    if aabb.stride < wgt::AABB_GEOMETRY_MIN_STRIDE {
+                        return Err(BuildAccelerationStructureError::AabbStrideTooSmall(
+                            blas.error_ident(),
+                            wgt::AABB_GEOMETRY_MIN_STRIDE,
+                            aabb.stride,
+                        ));
+                    }
+
+                    if aabb.stride % 8 != 0 {
+                        return Err(BuildAccelerationStructureError::AabbStrideUnaligned(
+                            blas.error_ident(),
+                            8,
+                            aabb.stride,
+                        ));
+                    }
+
+                    if aabb.primitive_offset as u64 % 8 != 0 {
+                        return Err(
+                            BuildAccelerationStructureError::AabbPrimitiveOffsetUnaligned(
+                                blas.error_ident(),
+                                8,
+                                aabb.primitive_offset as u64,
+                            ),
+                        );
+                    }
+
+                    let aabb_buffer = &aabb.aabb_buffer;
+                    let aabb_pending = state.tracker.buffers.set_single(
+                        aabb_buffer,
+                        BufferUses::BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT,
+                    );
+                    let aabb_raw = aabb_buffer.as_ref().try_raw(state.snatch_guard)?;
+                    aabb_buffer.check_usage(BufferUsages::BLAS_INPUT)?;
+
+                    if let Some(barrier) = aabb_pending.map(|pending| {
+                        pending.into_hal(aabb_buffer.as_ref(), state.snatch_guard)
+                    }) {
+                        input_barriers.push(barrier);
+                    }
+
+                    let required_size = aabb.primitive_offset as u64
+                        + aabb.size.primitive_count as u64 * aabb.stride;
+                    if aabb_buffer.size < required_size {
+                        return Err(BuildAccelerationStructureError::InsufficientBufferSize(
+                            aabb_buffer.error_ident(),
+                            aabb_buffer.size,
+                            required_size,
+                        ));
+                    }
+
+                    state.buffer_memory_init_actions.extend(
+                        aabb_buffer.initialization_status.read().create_action(
+                            aabb_buffer,
+                            (aabb.primitive_offset as u64)..required_size,
+                            MemoryInitKind::NeedsInitializedMemory,
+                        ),
+                    );
+
+                    aabb_entries.push(hal::AccelerationStructureAABBs::<dyn hal::DynBuffer> {
+                        buffer: Some(aabb_raw),
+                        offset: aabb.primitive_offset,
+                        count: aabb.size.primitive_count,
+                        stride: aabb.stride,
+                        flags: aabb.size.flags,
+                    });
+                }
+
+                {
+                    let scratch_buffer_offset = *scratch_buffer_blas_size;
+                    *scratch_buffer_blas_size += align_to(
+                        blas.size_info.build_scratch_size as u32,
+                        state.device.alignments.ray_tracing_scratch_buffer_alignment,
+                    ) as u64;
+
+                    blas_storage.push(BlasStore {
+                        blas: blas.clone(),
+                        entries: hal::AccelerationStructureEntries::AABBs(aabb_entries),
+                        scratch_buffer_offset,
+                    });
+                }
+            }
         }
     }
     Ok(())
-}
-
-fn map_blas<'a>(
-    storage: &'a BlasStore<'_>,
-    scratch_buffer: &'a dyn hal::DynBuffer,
-    snatch_guard: &'a SnatchGuard,
-    blases_compactable: &mut Vec<(
-        &'a dyn hal::DynBuffer,
-        &'a dyn hal::DynAccelerationStructure,
-    )>,
-) -> Result<
-    hal::BuildAccelerationStructureDescriptor<
-        'a,
-        dyn hal::DynBuffer,
-        dyn hal::DynAccelerationStructure,
-    >,
-    BuildAccelerationStructureError,
-> {
-    let BlasStore {
-        blas,
-        entries,
-        scratch_buffer_offset,
-    } = storage;
-    if blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
-        log::debug!("only rebuild implemented")
-    }
-    let raw = blas.try_raw(snatch_guard)?;
-
-    let state_lock = blas.compacted_state.lock();
-    if let BlasCompactState::Compacted = *state_lock {
-        return Err(BuildAccelerationStructureError::CompactedBlas(
-            blas.error_ident(),
-        ));
-    }
-
-    if blas
-        .flags
-        .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
-    {
-        blases_compactable.push((blas.compaction_buffer.as_ref().unwrap().as_ref(), raw));
-    }
-    Ok(hal::BuildAccelerationStructureDescriptor {
-        entries,
-        mode: hal::AccelerationStructureBuildMode::Build,
-        flags: blas.flags,
-        source_acceleration_structure: None,
-        destination_acceleration_structure: raw,
-        scratch_buffer,
-        scratch_buffer_offset: *scratch_buffer_offset,
-    })
 }
 
 fn build_blas<'a>(
