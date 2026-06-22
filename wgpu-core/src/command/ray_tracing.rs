@@ -20,11 +20,12 @@ use crate::{
     id::CommandEncoderId,
     init_tracker::MemoryInitKind,
     ray_tracing::{
-        ArcBlasBuildEntry, ArcBlasGeometries, ArcBlasTriangleGeometry, ArcBlasAabbGeometry, ArcTlasInstance,
-        ArcTlasPackage, BlasBuildEntry, BlasGeometries, BuildAccelerationStructureError,
-        OwnedBlasBuildEntry, OwnedTlasPackage, TlasPackage, BlasAabbGeometryInfo, BlasTriangleGeometryInfo,
+        ArcBlasAabbGeometry, ArcBlasBuildEntry, ArcBlasGeometries, ArcBlasTriangleGeometry,
+        ArcTlasInstance, ArcTlasPackage, BlasAabbGeometryInfo, BlasBuildEntry, BlasGeometries,
+        BlasTriangleGeometryInfo, BuildAccelerationStructureError, OwnedBlasBuildEntry,
+        OwnedTlasPackage, TlasPackage,
     },
-    resource::{Blas, BlasCompactState, Labeled, StagingBuffer, Tlas},
+    resource::{Blas, BlasCompactState, Buffer, Labeled, StagingBuffer, Tlas},
     scratch::ScratchBuffer,
     snatch::SnatchGuard,
     track::{PendingTransition, Tracker},
@@ -939,7 +940,8 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 }
             }
             ArcBlasGeometries::AabbGeometries(aabb_geometries) => {
-                let mut aabb_entries = Vec::<hal::AccelerationStructureAABBs<dyn hal::DynBuffer>>::new();
+                let mut aabb_entries =
+                    Vec::<hal::AccelerationStructureAABBs<dyn hal::DynBuffer>>::new();
                 for (i, aabb) in aabb_geometries.iter().enumerate() {
                     let size_desc = match &blas.sizes {
                         wgt::BlasGeometrySizeDescriptors::AABBs { descriptors } => descriptors,
@@ -1010,9 +1012,9 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                     let aabb_raw = aabb_buffer.as_ref().try_raw(state.snatch_guard)?;
                     aabb_buffer.check_usage(BufferUsages::BLAS_INPUT)?;
 
-                    if let Some(barrier) = aabb_pending.map(|pending| {
-                        pending.into_hal(aabb_buffer.as_ref(), state.snatch_guard)
-                    }) {
+                    if let Some(barrier) = aabb_pending
+                        .map(|pending| pending.into_hal(aabb_buffer.as_ref(), state.snatch_guard))
+                    {
                         input_barriers.push(barrier);
                     }
 
@@ -1060,6 +1062,56 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
         }
     }
     Ok(())
+}
+
+fn map_blas<'a>(
+    storage: &'a BlasStore<'_>,
+    scratch_buffer: &'a dyn hal::DynBuffer,
+    snatch_guard: &'a SnatchGuard,
+    blases_compactable: &mut Vec<(
+        &'a dyn hal::DynBuffer,
+        &'a dyn hal::DynAccelerationStructure,
+    )>,
+) -> Result<
+    hal::BuildAccelerationStructureDescriptor<
+        'a,
+        dyn hal::DynBuffer,
+        dyn hal::DynAccelerationStructure,
+    >,
+    BuildAccelerationStructureError,
+> {
+    let BlasStore {
+        blas,
+        entries,
+        scratch_buffer_offset,
+    } = storage;
+    if blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
+        log::debug!("only rebuild implemented")
+    }
+    let raw = blas.try_raw(snatch_guard)?;
+
+    let state_lock = blas.compacted_state.lock();
+    if let BlasCompactState::Compacted = *state_lock {
+        return Err(BuildAccelerationStructureError::CompactedBlas(
+            blas.error_ident(),
+        ));
+    }
+
+    if blas
+        .flags
+        .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
+    {
+        blases_compactable.push((blas.compaction_buffer.as_ref().unwrap().as_ref(), raw));
+    }
+    Ok(hal::BuildAccelerationStructureDescriptor {
+        entries,
+        mode: hal::AccelerationStructureBuildMode::Build,
+        flags: blas.flags,
+        source_acceleration_structure: None,
+        destination_acceleration_structure: raw,
+        scratch_buffer,
+        scratch_buffer_offset: *scratch_buffer_offset,
+    })
 }
 
 fn build_blas<'a>(
